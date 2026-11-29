@@ -1,0 +1,57 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Monthly cost budget for the course account, with email alerts at 50 % and
+  100 % of actual spend and at 100 % of forecast spend. Account-wide and free
+  (budget monitoring and alerts cost nothing), so it lives in its own stack and
+  survives teardown of the application stacks. Billing data updates up to three
+  times a day: this is a smoke detector, not a kill switch.
+  Deploy it in us-east-1: the resource type is not offered in eu-north-1.
+
+Parameters:
+  MonthlyLimitUsd:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    Description: Monthly cost budget in USD.
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Where the budget alerts go (not stored in the repo).
+
+Resources:
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-monthly-cost"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+
+Outputs:
+  BudgetName:
+    Value: !Sub "${AWS::StackName}-monthly-cost"

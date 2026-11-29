@@ -433,6 +433,34 @@ Resources:
                   ArnEquals:
                     ec2:Vpc: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${VpcId}"
 
+              # Practice 8 observability: alarms (generated names start with
+              # the stack name), the dashboard ("<stack>-orders") and saved
+              # Logs Insights queries (IDs are random, no resource-level scope).
+              - Sid: CloudWatchAlarms
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:ListTagsForResource
+                  - cloudwatch:TagResource
+                  - cloudwatch:UntagResource
+                Resource: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AppStackName}-*"
+              - Sid: CloudWatchDashboard
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutDashboard
+                  - cloudwatch:GetDashboard
+                  - cloudwatch:DeleteDashboards
+                Resource: !Sub "arn:${AWS::Partition}:cloudwatch::${AWS::AccountId}:dashboard/${AppStackName}-*"
+              - Sid: LogsQueryDefinitions
+                Effect: Allow
+                Action:
+                  - logs:PutQueryDefinition
+                  - logs:DeleteQueryDefinition
+                  - logs:DescribeQueryDefinitions
+                Resource: "*"
+
               # Generated ALB and target group names are truncated (for example
               # "sis3-a-LoadB-1h287baxwVLv"), so they can't be scoped by stack
               # name; these are limited to this account and region instead.

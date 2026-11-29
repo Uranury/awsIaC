@@ -12,6 +12,8 @@
 #   DESIRED_COUNT   Fargate tasks (default 2)
 #   ENVIRONMENT     EnvironmentName parameter (default dev)
 #   VPC_ID, SUBNET_IDS  (comma-separated) network to use (default: the default VPC and its default subnets)
+#   ALARM_EMAIL     email subscribed to the alarm topic (only sent when set; an
+#                   unset ALARM_EMAIL keeps the value of the previous deploy)
 set -euo pipefail
 
 STACK="${1:-}"
@@ -58,6 +60,11 @@ if [[ "$STATUS" == "ROLLBACK_COMPLETE" ]]; then
   aws cloudformation wait stack-delete-complete --stack-name "$STACK"
 fi
 
+EXTRA_PARAMS=()
+if [[ -n "${ALARM_EMAIL:-}" ]]; then
+  EXTRA_PARAMS+=("AlarmEmail=$ALARM_EMAIL")
+fi
+
 cfn_deploy() {
   aws cloudformation deploy \
     --stack-name "$STACK" \
@@ -65,7 +72,7 @@ cfn_deploy() {
     --capabilities CAPABILITY_IAM \
     --no-fail-on-empty-changeset \
     --tags "Project=sis3" "Stack=$STACK" \
-    --parameter-overrides "EnvironmentName=$ENVIRONMENT" "VpcId=$VPC_ID" "SubnetIds=$SUBNET_IDS" "$@"
+    --parameter-overrides "EnvironmentName=$ENVIRONMENT" "VpcId=$VPC_ID" "SubnetIds=$SUBNET_IDS" ${EXTRA_PARAMS[@]+"${EXTRA_PARAMS[@]}"} "$@"
 }
 
 output() {
@@ -116,4 +123,8 @@ curl -fsS --max-time 5 "$URL/" && echo
 echo
 aws cloudformation describe-stacks --stack-name "$STACK" \
   --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output table
+if [[ -n "${ALARM_EMAIL:-}" ]]; then
+  echo "Alarm emails go to $ALARM_EMAIL: click the link in the 'AWS Notification - Subscription Confirmation' email,"
+  echo "otherwise the subscription stays PendingConfirmation and alarms reach nobody."
+fi
 echo "Deployed. Try:  curl -X POST $URL/orders -H 'Content-Type: application/json' -d '{\"orderId\":\"o-1\",\"amount\":10}'"
