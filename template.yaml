@@ -4,6 +4,8 @@ Description: >-
   OrderPlaced event to SNS; SNS fans it out to SQS (with a DLQ); an idempotent
   Lambda consumer processes it, using a DynamoDB table for deduplication.
   No resource names are hardcoded: CloudFormation generates them from the stack name.
+  Observability (Practice 8): EMF custom metrics, saved Logs Insights queries,
+  symptom alarms to an SNS topic, a CloudWatch dashboard and X-Ray tracing.
 
 Parameters:
   EnvironmentName:
@@ -31,9 +33,18 @@ Parameters:
   SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
     Description: Public subnets (at least two AZs) for the ALB and the tasks.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: >-
+      Email address subscribed to the alarm topic (empty = no subscription).
+      Passed at deploy time (deploy.sh reads ALARM_EMAIL), never stored in the repo.
+      The subscription stays PendingConfirmation until the link in the email is clicked.
 
 Conditions:
   HasImage: !Not [!Equals [!Ref ImageTag, ""]]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
 
 Resources:
   # ---------------------------------------------------------------- messaging
@@ -145,6 +156,15 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: !GetAtt ConsumerLogGroup.Arn
+              # Active tracing: Lambda sends the function segment, the X-Ray SDK
+              # in the code sends the DynamoDB subsegments. A hand-written role
+              # needs this explicitly (SAM would add it).
+              - Sid: XRay
+                Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: "*" # these actions have no resource-level permissions
 
   ConsumerFunction:
     Type: AWS::Lambda::Function
@@ -160,6 +180,9 @@ Resources:
       Environment:
         Variables:
           DEDUPE_TABLE: !Ref DedupeTable
+          STACK_NAME: !Ref AWS::StackName # Stack dimension of the EMF metrics
+      TracingConfig:
+        Mode: Active
       LoggingConfig:
         LogGroup: !Ref ConsumerLogGroup
       Tags:
@@ -379,6 +402,219 @@ Resources:
       Tags:
         - { Key: Environment, Value: !Ref EnvironmentName }
 
+  # ------------------------------------------------------------ observability
+  # Alarm notifications. CloudWatch alarms in the same account may publish to
+  # an unencrypted topic without a topic policy.
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Tags:
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  # Symptom: a message failed every retry and needs a human.
+  # On-call action: read the message in the DLQ, find its correlationId in the
+  # "errors by type" query, fix, then redrive the DLQ.
+  DlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        A message is in the orders dead-letter queue: it failed 5 times. Look it up
+        by correlationId in Logs Insights, fix the cause, then redrive the DLQ.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - { Name: QueueName, Value: !GetAtt OrdersDeadLetterQueue.QueueName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching # no data = an empty DLQ
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # Symptom: users get 5xx. Errors from the load balancer itself (502/503/504,
+  # e.g. no healthy task) count as well as errors returned by the tasks.
+  # 3 of 5 one-minute periods above 1 %.
+  Alb5xxRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >-
+        More than 1 % of API requests returned 5xx in 3 of the last 5 minutes.
+        Check the ECS service events and the healthy target count, then the
+        service log group for ERROR lines.
+      Metrics:
+        - Id: rate
+          Label: 5xx rate (%)
+          Expression: "100 * (FILL(elb5xx, 0) + FILL(target5xx, 0)) / (FILL(requests, 0) + FILL(elb5xx, 0))"
+          ReturnData: true
+        - Id: elb5xx
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_ELB_5XX_Count
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+        - Id: target5xx
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching # no traffic = no errors
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  # Saved Logs Insights queries (console: Logs Insights -> Saved queries,
+  # folder = stack name). Both log groups keep 7 days of data.
+  ErrorsByTypeQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "${AWS::StackName}/errors-by-type"
+      LogGroupNames: [!Ref ServiceLogGroup, !Ref ConsumerLogGroup]
+      QueryString: |
+        fields @timestamp, @log, errorType, msg, route
+        | filter level = "ERROR"
+        | stats count(*) as errors by errorType, msg
+        | sort errors desc
+        | limit 20
+
+  LatencyByRouteQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "${AWS::StackName}/p95-latency-per-route"
+      LogGroupNames: [!Ref ServiceLogGroup]
+      QueryString: |
+        filter msg = "request" and ispresent(durationMs)
+        | stats pct(durationMs, 95) as p95, pct(durationMs, 50) as p50, count(*) as calls by route, bin(5m)
+        | sort p95 desc
+
+  OneRequestQuery:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: !Sub "${AWS::StackName}/one-request-by-correlation-id"
+      LogGroupNames: [!Ref ServiceLogGroup, !Ref ConsumerLogGroup]
+      QueryString: |
+        fields @timestamp, @log, level, msg, route, status, eventId, errorType
+        | filter correlationId = "PUT-THE-ID-HERE"
+        | sort @timestamp asc
+
+  # Traffic, errors, latency, saturation, with the alarm status on top.
+  # Needs the Lambda, so it is created on the second deploy pass.
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: HasImage
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-orders"
+      DashboardBody: !Sub |
+        {
+          "start": "-PT3H",
+          "periodOverride": "inherit",
+          "widgets": [
+            {
+              "type": "alarm", "x": 0, "y": 0, "width": 24, "height": 3,
+              "properties": {
+                "title": "Alarms",
+                "alarms": ["${DlqDepthAlarm.Arn}", "${Alb5xxRateAlarm.Arn}"]
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 3, "width": 12, "height": 6,
+              "properties": {
+                "title": "Traffic: API requests, consumer invocations, orders (per minute)",
+                "region": "${AWS::Region}", "view": "timeSeries", "stat": "Sum", "period": 60,
+                "metrics": [
+                  ["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", {"label": "ALB requests"}],
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${ConsumerFunction}", {"label": "Consumer invocations"}],
+                  ["CourseProject/Orders", "OrdersProcessed", "Stack", "${AWS::StackName}", {"label": "Orders processed (EMF)"}],
+                  ["CourseProject/Orders", "DuplicatesSkipped", "Stack", "${AWS::StackName}", {"label": "Duplicates skipped (EMF)"}]
+                ]
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 3, "width": 12, "height": 6,
+              "properties": {
+                "title": "Errors: 5xx rate (%) and failed orders",
+                "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                "metrics": [
+                  [{"expression": "100 * (FILL(elb5xx, 0) + FILL(target5xx, 0)) / (FILL(requests, 0) + FILL(elb5xx, 0))", "label": "5xx rate (%)", "id": "rate"}],
+                  ["AWS/ApplicationELB", "HTTPCode_ELB_5XX_Count", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", {"id": "elb5xx", "stat": "Sum", "visible": false}],
+                  [".", "HTTPCode_Target_5XX_Count", ".", ".", {"id": "target5xx", "stat": "Sum", "visible": false}],
+                  [".", "RequestCount", ".", ".", {"id": "requests", "stat": "Sum", "visible": false}],
+                  ["CourseProject/Orders", "OrdersFailed", "Stack", "${AWS::StackName}", {"label": "Orders failed (EMF)", "stat": "Sum", "yAxis": "right"}],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${OrdersDeadLetterQueue.QueueName}", {"label": "DLQ depth", "stat": "Maximum", "yAxis": "right"}]
+                ],
+                "annotations": {"horizontal": [{"label": "5xx alarm: 1 %", "value": 1}]},
+                "yAxis": {"left": {"min": 0, "label": "%"}, "right": {"min": 0, "label": "count"}}
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 9, "width": 12, "height": 6,
+              "properties": {
+                "title": "Latency: ALB target response time and consumer duration (ms)",
+                "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                "metrics": [
+                  [{"expression": "1000 * alb50", "label": "API p50", "id": "api50"}],
+                  [{"expression": "1000 * alb95", "label": "API p95", "id": "api95"}],
+                  [{"expression": "1000 * alb99", "label": "API p99", "id": "api99"}],
+                  ["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", {"id": "alb50", "stat": "p50", "visible": false}],
+                  ["...", {"id": "alb95", "stat": "p95", "visible": false}],
+                  ["...", {"id": "alb99", "stat": "p99", "visible": false}],
+                  ["AWS/Lambda", "Duration", "FunctionName", "${ConsumerFunction}", {"label": "Consumer p50", "stat": "p50"}],
+                  ["...", {"label": "Consumer p99", "stat": "p99"}]
+                ],
+                "yAxis": {"left": {"min": 0, "label": "ms"}}
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 9, "width": 12, "height": 6,
+              "properties": {
+                "title": "Saturation: ECS CPU/memory (%), Lambda concurrency and throttles, queue age (s)",
+                "region": "${AWS::Region}", "view": "timeSeries", "period": 60,
+                "metrics": [
+                  ["AWS/ECS", "CPUUtilization", "ClusterName", "${Cluster}", "ServiceName", "${Service.Name}", {"label": "ECS CPU %", "stat": "Maximum"}],
+                  [".", "MemoryUtilization", ".", ".", ".", ".", {"label": "ECS memory %", "stat": "Maximum"}],
+                  ["AWS/Lambda", "ConcurrentExecutions", "FunctionName", "${ConsumerFunction}", {"label": "Lambda concurrency (max 5)", "stat": "Maximum", "yAxis": "right"}],
+                  [".", "Throttles", ".", ".", {"label": "Lambda throttles", "stat": "Sum", "yAxis": "right"}],
+                  ["AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", "${OrdersQueue.QueueName}", {"label": "Oldest message age (s)", "stat": "Maximum", "yAxis": "right"}],
+                  ["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${TargetGroup.TargetGroupFullName}", "LoadBalancer", "${LoadBalancer.LoadBalancerFullName}", {"label": "Healthy tasks", "stat": "Minimum", "yAxis": "right"}]
+                ],
+                "yAxis": {"left": {"min": 0, "max": 100, "label": "%"}, "right": {"min": 0}}
+              }
+            }
+          ]
+        }
+
 Outputs:
   AlbUrl:
     Description: Public URL of the API
@@ -408,3 +644,15 @@ Outputs:
     Value: !Ref ConsumerFunction
   ImageTag:
     Value: !Ref ImageTag
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
+  DlqDepthAlarmName:
+    Value: !Ref DlqDepthAlarm
+  Alb5xxRateAlarmName:
+    Value: !Ref Alb5xxRateAlarm
+  DashboardName:
+    Condition: HasImage
+    Value: !Ref Dashboard
+  DashboardUrl:
+    Condition: HasImage
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${Dashboard}"

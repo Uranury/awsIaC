@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -146,4 +147,40 @@ func TestGetEvent(t *testing.T) {
 			t.Fatalf("GET /orders/evt-1 = %d %s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestCorrelationIDIsReturnedAndPublished(t *testing.T) {
+	p := &fakeSNS{}
+	rec := do(newTestServer(p, &fakeDB{}), http.MethodPost, "/orders",
+		`{"orderId":"o-1"}`, map[string]string{"X-Correlation-Id": "c-abc"})
+	if got := rec.Header().Get("X-Correlation-Id"); got != "c-abc" {
+		t.Fatalf("response X-Correlation-Id = %q, want c-abc", got)
+	}
+	attr, ok := p.got.MessageAttributes["correlationId"]
+	if !ok || aws.ToString(attr.StringValue) != "c-abc" || aws.ToString(attr.DataType) != "String" {
+		t.Fatalf("SNS message attributes = %+v", p.got.MessageAttributes)
+	}
+
+	rec = do(newTestServer(&fakeSNS{}, &fakeDB{}), http.MethodGet, "/", "", nil)
+	if rec.Header().Get("X-Correlation-Id") == "" {
+		t.Fatal("no correlation ID generated when the client sent none")
+	}
+}
+
+func TestRequestLogLine(t *testing.T) {
+	var buf bytes.Buffer
+	s := &server{sns: &fakeSNS{}, db: &fakeDB{}, topicArn: "t", table: "t",
+		log: slog.New(slog.NewJSONHandler(&buf, nil))}
+	h := s.routes()
+	do(h, http.MethodGet, "/health", "", nil)
+	do(h, http.MethodGet, "/orders/evt-42", "", map[string]string{"X-Correlation-Id": "c-1"})
+
+	var line map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+		t.Fatalf("want exactly one JSON line (health checks not logged), got %q: %v", buf.String(), err)
+	}
+	if line["msg"] != "request" || line["route"] != "GET /orders/{eventId}" || line["status"] != float64(404) ||
+		line["correlationId"] != "c-1" || line["durationMs"] == nil {
+		t.Fatalf("request log line = %v", line)
+	}
 }

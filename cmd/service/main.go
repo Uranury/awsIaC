@@ -8,6 +8,12 @@
 // A client may send an Idempotency-Key header on POST /orders; it becomes the
 // eventId, so a retried request produces the same event and the consumer
 // processes it only once.
+//
+// Every request gets a correlation ID: the X-Correlation-Id header if the
+// client sent one, otherwise a new one. It is returned in the response header,
+// written on every log line, and sent to the consumer as an SNS message
+// attribute. Each request ends with one JSON "request" log line (route
+// template, status, durationMs) that the Logs Insights queries read.
 package main
 
 import (
@@ -29,7 +35,20 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
+	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
 )
+
+const correlationHeader = "X-Correlation-Id"
+
+type ctxKey struct{}
+
+// logger returns the request's logger (with its correlationId) or the default.
+func (s *server) logger(ctx context.Context) *slog.Logger {
+	if l, ok := ctx.Value(ctxKey{}).(*slog.Logger); ok {
+		return l
+	}
+	return s.log
+}
 
 type orderRequest struct {
 	OrderID         string  `json:"orderId"`
@@ -114,7 +133,55 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /{$}", s.info)
 	mux.HandleFunc("POST /orders", s.placeOrder)
 	mux.HandleFunc("GET /orders/{eventId}", s.getEvent)
-	return mux
+	return s.observe(mux)
+}
+
+// statusRecorder remembers the status code the handler wrote.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// observe sets the correlation ID and logs one line per request. The route is
+// the pattern that matched (e.g. "GET /orders/{eventId}"), never the raw path,
+// so a query can group by it. Health checks are not logged: the ALB sends one
+// every 15 s per target, and they would be most of the log volume.
+func (s *server) observe(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cid := r.Header.Get(correlationHeader)
+		if cid == "" || len(cid) > 128 {
+			cid = newID()
+		}
+		w.Header().Set(correlationHeader, cid)
+		log := s.log.With("correlationId", cid)
+		r = r.WithContext(context.WithValue(r.Context(), ctxKey{}, log))
+
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		mux.ServeHTTP(rec, r)
+
+		_, route := mux.Handler(r)
+		if route == "GET /health" {
+			return
+		}
+		if route == "" {
+			route = "unmatched"
+		}
+		level := slog.LevelInfo
+		if rec.status >= 500 {
+			level = slog.LevelError
+		}
+		log.Log(r.Context(), level, "request",
+			"route", route,
+			"method", r.Method,
+			"status", rec.status,
+			"durationMs", float64(time.Since(start).Microseconds())/1000)
+	})
 }
 
 func (s *server) info(w http.ResponseWriter, _ *http.Request) {
@@ -151,16 +218,24 @@ func (s *server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := json.Marshal(ev)
 
-	out, err := s.sns.Publish(r.Context(), &sns.PublishInput{
+	cid := w.Header().Get(correlationHeader)
+	in := &sns.PublishInput{
 		TopicArn: aws.String(s.topicArn),
 		Message:  aws.String(string(body)),
-	})
+	}
+	if cid != "" {
+		in.MessageAttributes = map[string]snstypes.MessageAttributeValue{
+			"correlationId": {DataType: aws.String("String"), StringValue: aws.String(cid)},
+		}
+	}
+	log := s.logger(r.Context())
+	out, err := s.sns.Publish(r.Context(), in)
 	if err != nil {
-		s.log.Error("publish failed", "eventId", eventID, "error", err.Error())
+		log.Error("publish failed", "errorType", "SNSPublishError", "eventId", eventID, "error", err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not publish event"})
 		return
 	}
-	s.log.Info("event published", "eventId", eventID, "orderId", req.OrderID, "snsMessageId", aws.ToString(out.MessageId))
+	log.Info("event published", "eventId", eventID, "orderId", req.OrderID, "snsMessageId", aws.ToString(out.MessageId))
 	writeJSON(w, http.StatusAccepted, map[string]string{"eventId": eventID, "status": "PUBLISHED"})
 }
 
@@ -171,7 +246,7 @@ func (s *server) getEvent(w http.ResponseWriter, r *http.Request) {
 		ConsistentRead: aws.Bool(true),
 	})
 	if err != nil {
-		s.log.Error("get item failed", "error", err.Error())
+		s.logger(r.Context()).Error("get item failed", "errorType", "DynamoDBError", "error", err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not read table"})
 		return
 	}

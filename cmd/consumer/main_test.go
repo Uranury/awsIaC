@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"testing"
@@ -106,5 +108,71 @@ func TestLiveClaimIsRetriedLater(t *testing.T) {
 	resp, err := c.handle(context.Background(), batch(`{"eventId":"evt-1","orderId":"o-1"}`))
 	if err != nil || len(resp.BatchItemFailures) != 1 {
 		t.Fatalf("handle = %v, failures %v; want the message reported for retry", err, failedIDs(resp))
+	}
+}
+
+func TestBatchEmitsEMFMetrics(t *testing.T) {
+	c, _ := newTestConsumer()
+	var out bytes.Buffer
+	c.metrics, c.stack = &out, "practice8"
+	msg := `{"eventId":"evt-1","orderId":"o-1"}`
+	if _, err := c.handle(context.Background(), batch(msg, msg, `not json`)); err != nil {
+		t.Fatal(err)
+	}
+
+	var line struct {
+		AWS struct {
+			CloudWatchMetrics []struct {
+				Namespace  string
+				Dimensions [][]string
+				Metrics    []struct{ Name, Unit string }
+			}
+		} `json:"_aws"`
+		Stack             string
+		OrdersProcessed   int
+		DuplicatesSkipped int
+		OrdersFailed      int
+	}
+	if err := json.Unmarshal(out.Bytes(), &line); err != nil {
+		t.Fatalf("EMF line is not one JSON object: %v (%q)", err, out.String())
+	}
+	if len(line.AWS.CloudWatchMetrics) != 1 || line.AWS.CloudWatchMetrics[0].Namespace != metricNamespace {
+		t.Fatalf("CloudWatchMetrics = %+v", line.AWS.CloudWatchMetrics)
+	}
+	if d := line.AWS.CloudWatchMetrics[0].Dimensions; len(d) != 1 || len(d[0]) != 1 || d[0][0] != "Stack" {
+		t.Fatalf("dimensions = %v, want [[Stack]]", d)
+	}
+	if line.Stack != "practice8" || line.OrdersProcessed != 1 || line.DuplicatesSkipped != 1 || line.OrdersFailed != 1 {
+		t.Fatalf("metric values = %+v", line)
+	}
+}
+
+func TestErrorTypes(t *testing.T) {
+	c, store := newTestConsumer()
+	store.rows["evt-busy"] = inProgress
+	cases := map[string]string{
+		`not json`:                               "BadMessage",
+		`{"orderId":"o-1"}`:                      "BadMessage",
+		`{"eventId":"evt-busy","orderId":"o-1"}`: "InFlight",
+		`{"eventId":"evt-x","orderId":"o-1","simulateFailure":true}`: "SimulatedFailure",
+	}
+	for body, want := range cases {
+		_, err := c.process(context.Background(), c.log, events.SQSMessage{Body: body})
+		if got := errorType(err); got != want {
+			t.Errorf("%s: errorType = %s (%v), want %s", body, got, err, want)
+		}
+	}
+}
+
+func TestCorrelationIDFromMessageAttributes(t *testing.T) {
+	cid := "c-123"
+	msg := events.SQSMessage{MessageAttributes: map[string]events.SQSMessageAttribute{
+		"correlationId": {DataType: "String", StringValue: &cid},
+	}}
+	if got := correlationID(msg); got != cid {
+		t.Fatalf("correlationID = %q, want %q", got, cid)
+	}
+	if got := correlationID(events.SQSMessage{}); got != "" {
+		t.Fatalf("correlationID without attribute = %q, want empty", got)
 	}
 }

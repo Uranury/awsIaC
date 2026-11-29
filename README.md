@@ -43,7 +43,8 @@ The script:
 It finishes by printing the stack outputs (ALB URL, ECR repository URI,
 queue URL, …). Running it again deploys a new version.
 
-Optional variables: `AWS_REGION`, `DESIRED_COUNT`, `ENVIRONMENT`, `VPC_ID`, `SUBNET_IDS`.
+Optional variables: `AWS_REGION`, `DESIRED_COUNT`, `ENVIRONMENT`, `VPC_ID`, `SUBNET_IDS`,
+`ALARM_EMAIL` (subscribes that address to the alarm topic; see [Observability](#observability-practice-8)).
 
 ## Try it
 
@@ -63,6 +64,95 @@ curl -X POST $URL/orders -H 'Content-Type: application/json' \
      -d '{"orderId":"o-bad","simulateFailure":true}'
 ```
 
+## Observability (Practice 8)
+
+Everything below is in `template.yaml` (except the budget, `infra/budget.yaml`),
+so it is created and deleted with the stack.
+
+| Step | What | Where |
+|---|---|---|
+| Custom metric | The consumer writes one **EMF** line per batch: `OrdersProcessed`, `DuplicatesSkipped`, `OrdersFailed` (Count) in namespace **`CourseProject/Orders`**, one dimension **`Stack`** = stack name. No `PutMetricData` call or permission. IDs (`eventId`, `orderId`, `correlationId`) stay in the log lines, never in dimensions. | `cmd/consumer/main.go` (`emitMetrics`) |
+| Structured logs | JSON (`log/slog`) everywhere. The API writes one `"msg":"request"` line per call with `route` (the matched pattern, e.g. `GET /orders/{eventId}`), `status`, `durationMs`, `correlationId`; health checks are not logged. Failures carry `errorType`. | `cmd/service/main.go` (`observe`) |
+| Correlation ID | `X-Correlation-Id` from the client, or a new one. Returned in the response header, on every API log line, sent as the SNS message attribute `correlationId`, which raw delivery passes on to SQS, and logged by the consumer. | both |
+| Saved queries | `<stack>/errors-by-type`, `<stack>/p95-latency-per-route`, `<stack>/one-request-by-correlation-id` (`AWS::Logs::QueryDefinition`) | Logs Insights → Saved queries |
+| Alarms → SNS | `DlqDepthAlarm`: DLQ `ApproximateNumberOfMessagesVisible` (Maximum) > 0 for 1 minute. `Alb5xxRateAlarm`: (ELB 5xx + target 5xx) / requests > 1 % in 3 of 5 minutes. Missing data = not breaching. Both notify `AlarmTopic` on ALARM and on OK. | CloudWatch → Alarms |
+| Dashboard | `<stack>-orders`: alarm status on top, then traffic, errors (5xx rate with the 1 % line, failed orders, DLQ depth), latency (API p50/p95/p99, consumer p50/p99), saturation (ECS CPU/memory, Lambda concurrency/throttles, oldest message age, healthy tasks). Exported JSON: `observability/dashboard.json`. | CloudWatch → Dashboards |
+| Tracing | Lambda **Active** tracing, plus the X-Ray SDK for Go on the DynamoDB client, so a trace shows the client, the Lambda service, the function and DynamoDB. | X-Ray → Trace map |
+| Budget | Monthly cost budget, email at 50 % and 100 % actual and 100 % forecast. | `infra/budget.yaml` |
+| Retention | Both log groups: 7 days (they are the only log groups the stack writes to). | `template.yaml` |
+
+### Run it
+
+```bash
+export AWS_REGION=eu-north-1
+ALARM_EMAIL=you@example.com ./deploy.sh practice8   # then click the confirmation link in the email
+aws sns list-subscriptions-by-topic --topic-arn "$(aws cloudformation describe-stacks --stack-name practice8 \
+  --query "Stacks[0].Outputs[?OutputKey=='AlarmTopicArn'].OutputValue" --output text)" \
+  --query 'Subscriptions[].[Endpoint,SubscriptionArn]' --output text      # an ARN, not PendingConfirmation
+
+scripts/traffic.sh practice8 60          # traffic for the dashboard, metrics and traces
+
+# DLQ alarm: a poison message fails 5 times (~15 min with the 185 s visibility timeout), then lands in the DLQ
+URL=$(aws cloudformation describe-stacks --stack-name practice8 --query "Stacks[0].Outputs[?OutputKey=='AlbUrl'].OutputValue" --output text)
+curl -X POST $URL/orders -H 'Content-Type: application/json' -H 'X-Correlation-Id: poison-1' \
+     -d '{"orderId":"o-bad","simulateFailure":true}'
+
+scripts/export-dashboard.sh practice8    # writes observability/dashboard.json
+
+# budget (account-wide, its own stack, free). AWS::Budgets::Budget is only offered
+# in us-east-1 (validate-template in eu-north-1 rejects the type).
+aws cloudformation deploy --region us-east-1 --stack-name cost-budget --template-file infra/budget.yaml \
+  --parameter-overrides AlertEmail=you@example.com MonthlyLimitUsd=10
+```
+
+### The queries
+
+Errors by type (service and consumer log groups):
+
+```
+fields @timestamp, @log, errorType, msg, route
+| filter level = "ERROR"
+| stats count(*) as errors by errorType, msg
+| sort errors desc
+| limit 20
+```
+
+p95 latency per route (service log group):
+
+```
+filter msg = "request" and ispresent(durationMs)
+| stats pct(durationMs, 95) as p95, pct(durationMs, 50) as p50, count(*) as calls by route, bin(5m)
+| sort p95 desc
+```
+
+One request across both log groups:
+
+```
+fields @timestamp, @log, level, msg, route, status, eventId, errorType
+| filter correlationId = "PUT-THE-ID-HERE"
+| sort @timestamp asc
+```
+
+### Notes
+
+- **Why EMF only in the Lambda.** CloudWatch Logs extracts EMF from Lambda
+  output on its own. The ECS tasks log through the `awslogs` driver, which
+  doesn't send the EMF header, so EMF from the API would stay a plain log line.
+  The API's numbers come from the ALB metrics (requests, 5xx, latency).
+- **Why the X-Ray SDK.** The X-Ray SDKs have been in maintenance mode since
+  25 Feb 2026 (end of support 25 Feb 2027). The course accepts either path. In a
+  container-image Lambda, OpenTelemetry would need the ADOT collector built into
+  the image. The SDK only needs the daemon that Lambda already runs for Active
+  tracing. Moving to OpenTelemetry is the follow-up for SIS 4.
+- **Not traced: the API on ECS.** It would need a collector or daemon sidecar
+  in the task, so each consumer trace starts at the Lambda. The correlation ID
+  links the API's and the consumer's log lines instead.
+- **Sampling.** Default rule (1 request/s + 5 %). No custom rule is created, so there is none to delete.
+- **Cost.** Three custom metrics × 1 dimension value ≈ $0.90/month while
+  data arrives (prorated by hour), 2 standard alarms ≈ $0.20/month, the
+  dashboard is free (first three), traces are free (first 100,000/month), the
+  budget is free.
+
 ## Teardown
 
 ```bash
@@ -81,6 +171,8 @@ This deletes the stack. The ECR repository is emptied automatically
 | `cmd/consumer/` | Idempotent SQS consumer (Lambda, partial batch failures). |
 | `Dockerfile` | Multi-stage build with two targets, `service` (distroless) and `consumer` (Lambda `provided:al2023`). |
 | `deploy.sh` / `teardown.sh` | Deploy and delete a stack by name. |
+| `scripts/traffic.sh` / `scripts/export-dashboard.sh` | Generate test traffic; export the deployed dashboard to `observability/dashboard.json`. |
+| `infra/budget.yaml` | Monthly cost budget with email alerts (separate, account-wide stack). |
 | `.github/workflows/` | `deploy.yml` (test → build → deploy on push to `master`) and `ci.yml` (tests on pull requests). |
 | `infra/github-oidc.yaml` | One-time bootstrap: GitHub OIDC provider, deploy role, CloudFormation service role. |
 
